@@ -67,11 +67,9 @@ data class MemberBalanceSummary(
 )
 
 data class MemberBillDetail(
-    val splitId: Long,
     val payeeName: String,
     val category: String,
-    val shareAmountPaise: Long,
-    val createdAt: Long
+    val shareAmountPaise: Long
 )
 
 object SplitCalculator {

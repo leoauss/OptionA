@@ -4,7 +4,6 @@ import android.content.Context
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
-import androidx.room.Insert
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
@@ -13,7 +12,6 @@ import kotlinx.coroutines.flow.Flow
 
 object ExpenseStatus {
     const val PENDING = "PENDING"
-    const val CONFIRMED = "CONFIRMED"
 }
 
 @Entity(tableName = "expenses")
@@ -24,7 +22,6 @@ data class ExpenseEntity(
     val mcc: String?,
     val category: String,
     val amount: Double,
-    val tpapUsed: String,
     val status: String, // "PENDING" or "CONFIRMED"
     val createdAt: Long = System.currentTimeMillis(),
     val groupId: Long? = null // Optional link to GroupEntity
@@ -32,9 +29,6 @@ data class ExpenseEntity(
 
 @Dao
 interface ExpenseDao {
-    @Insert
-    suspend fun insert(expense: ExpenseEntity): Long
-
     @Query("SELECT * FROM expenses WHERE status = 'PENDING' ORDER BY createdAt DESC LIMIT 1")
     suspend fun getLatestPending(): ExpenseEntity?
 
@@ -58,7 +52,7 @@ interface ExpenseDao {
         MemberEntity::class,
         ExpenseSplitEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {

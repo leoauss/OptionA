@@ -8,8 +8,7 @@ data class ParsedUpiQr(
     val payeeName: String,   // pn: e.g. GANESH DAIRY
     val mcc: String?,        // mc: 4-digit ISO 18245 code (e.g. "5451")
     val category: String,    // Resolved human-readable category
-    val presetAmount: String?, // am: Present only on dynamic/fixed-amount QRs
-    val isSigned: Boolean    // Whether the QR contains a cryptographic signature
+    val presetAmount: String? // am: Present only on dynamic/fixed-amount QRs
 )
 
 object UpiQrParser {
@@ -22,7 +21,6 @@ object UpiQrParser {
         val payeeName = uri.getQueryParameter("pn")?.takeIf { it.isNotBlank() } ?: vpa
         val mcc = uri.getQueryParameter("mc")?.takeIf { it.isNotBlank() && it != "0000" }
         val presetAmount = uri.getQueryParameter("am")
-        val isSigned = !uri.getQueryParameter("sign").isNullOrBlank()
 
         return ParsedUpiQr(
             rawQrString = trimmed,
@@ -30,8 +28,7 @@ object UpiQrParser {
             payeeName = payeeName,
             mcc = mcc,
             category = MccMapper.resolveCategory(mcc, payeeName),
-            presetAmount = presetAmount,
-            isSigned = isSigned
+            presetAmount = presetAmount
         )
     }
 }
@@ -49,6 +46,8 @@ object MccMapper {
         "5942" to "Books & Stationery",
         "5651" to "Clothing & Apparel"
     )
+
+    val ALL_CATEGORIES: List<String> = mccTable.values.toList() + "Uncategorized"
 
     fun resolveCategory(mcc: String?, payeeName: String): String {
         mcc?.let { code -> mccTable[code]?.let { return it } }

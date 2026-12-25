@@ -90,20 +90,6 @@ import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.round
 
-private val EXPENSE_CATEGORIES = listOf(
-    "Groceries & Supermarket",
-    "Dairy & Essentials",
-    "Bakery & Sweets",
-    "Food & Dining",
-    "Fast Food & Cafe",
-    "Pharmacy & Healthcare",
-    "Fuel & Transport",
-    "Auto & Cab",
-    "Books & Stationery",
-    "Clothing & Apparel",
-    "Uncategorized"
-)
-
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -137,7 +123,7 @@ fun UpiTrackerApp() {
     var scannedQr by remember { mutableStateOf<ParsedUpiQr?>(null) }
     var pendingExpense by remember { mutableStateOf<ExpenseEntity?>(null) }
 
-    // ON_RESUME confirmation loop: triggers when returning from GPay/PhonePe/Paytm/BHIM
+    // ON_RESUME confirmation loop: triggers when returning from Google Pay
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
@@ -159,7 +145,7 @@ fun UpiTrackerApp() {
             parsedQr = activeQr,
             splitDao = splitDao,
             onCancel = { scannedQr = null },
-            onProceed = { amount, category, targetTpap, groupId, selectedMembers, customSharesPaise ->
+            onProceed = { amount, category, groupId, selectedMembers, customSharesPaise ->
                 scope.launch {
                     expenseDao.clearAllPending()
                     splitDao.recordPendingExpenseWithSplits(
@@ -169,7 +155,6 @@ fun UpiTrackerApp() {
                             mcc = activeQr.mcc,
                             category = category,
                             amount = amount,
-                            tpapUsed = targetTpap.displayName,
                             status = ExpenseStatus.PENDING,
                             groupId = groupId
                         ),
@@ -180,8 +165,7 @@ fun UpiTrackerApp() {
                     TpapHandoffManager.executeHandoff(
                         context = context,
                         parsedQr = activeQr,
-                        amount = amount,
-                        targetTpap = targetTpap
+                        amount = amount
                     )
                 }
             }
@@ -450,7 +434,6 @@ private fun PaymentHandoffScreen(
     onProceed: (
         amount: Double,
         category: String,
-        targetTpap: TpapApp,
         groupId: Long?,
         selectedMembers: List<MemberEntity>,
         customSharesPaise: Map<Long, Long>?
@@ -461,7 +444,7 @@ private fun PaymentHandoffScreen(
 
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val installedTpaps = remember { TpapHandoffManager.getInstalledTpaps(context) }
+    val isGpayInstalled = remember { TpapHandoffManager.isGooglePayInstalled(context) }
 
     val isPresetAmount = !parsedQr.presetAmount.isNullOrBlank()
     var amountText by remember(parsedQr.rawQrString) {
@@ -469,9 +452,6 @@ private fun PaymentHandoffScreen(
     }
     var selectedCategory by remember(parsedQr.rawQrString) {
         mutableStateOf(parsedQr.category)
-    }
-    var selectedTpap by remember(installedTpaps) {
-        mutableStateOf(installedTpaps.firstOrNull())
     }
 
     // Group, Even/Uneven mode & custom shares state
@@ -526,14 +506,6 @@ private fun PaymentHandoffScreen(
         }
     }
 
-    val categories = remember(parsedQr.category) {
-        if (parsedQr.category in EXPENSE_CATEGORIES) {
-            EXPENSE_CATEGORIES
-        } else {
-            listOf(parsedQr.category) + EXPENSE_CATEGORIES
-        }
-    }
-
     Scaffold(
         modifier = Modifier
             .fillMaxSize()
@@ -581,7 +553,6 @@ private fun PaymentHandoffScreen(
                     Button(
                         onClick = {
                             val validAmount = parsedAmount ?: return@Button
-                            val tpap = selectedTpap ?: return@Button
                             val finalCustomShares = if (selectedGroup != null && splitMode == SplitMode.UNEVEN) {
                                 includedMembers.associate { it.id to (customSharesPaise[it.id] ?: 0L) }
                             } else {
@@ -590,17 +561,16 @@ private fun PaymentHandoffScreen(
                             onProceed(
                                 validAmount,
                                 selectedCategory,
-                                tpap,
                                 selectedGroup?.id,
                                 includedMembers,
                                 finalCustomShares
                             )
                         },
-                        enabled = isAmountValid && selectedTpap != null && isSplitValid,
+                        enabled = isAmountValid && isGpayInstalled && isSplitValid,
                         modifier = Modifier.weight(1.6f)
                     ) {
                         Text(
-                            text = selectedTpap?.let { "Pay via ${it.displayName}" } ?: "Pay"
+                            text = if (isGpayInstalled) "Pay via Google Pay" else "Google Pay Not Installed"
                         )
                     }
                 }
@@ -633,8 +603,8 @@ private fun PaymentHandoffScreen(
             Text(
                 text = when {
                     !isAmountValid -> "Enter the amount you want to pay"
-                    isOverStaticLimit -> "Over ₹2,000 NPCI gallery limit: UPI ID will be copied & app launched"
-                    else -> "Amount will be copied & QR shared directly to the selected UPI app"
+                    isOverStaticLimit -> "Over ₹2,000 NPCI gallery limit: UPI ID will be copied & Google Pay launched"
+                    else -> "Amount will be copied & QR shared directly to Google Pay"
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = if (isOverStaticLimit) {
@@ -698,7 +668,7 @@ private fun PaymentHandoffScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     contentPadding = PaddingValues(vertical = 8.dp)
                 ) {
-                    items(categories) { category ->
+                    items(MccMapper.ALL_CATEGORIES) { category ->
                         FilterChip(
                             selected = selectedCategory == category,
                             onClick = { selectedCategory = category },
@@ -708,32 +678,13 @@ private fun PaymentHandoffScreen(
                 }
             }
 
-            Column {
+            if (!isGpayInstalled) {
                 Text(
-                    text = "Pay with",
-                    style = MaterialTheme.typography.labelLarge
+                    text = "Google Pay is not installed on this device.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(vertical = 4.dp)
                 )
-                if (installedTpaps.isEmpty()) {
-                    Text(
-                        text = "No supported UPI app found on this device.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.padding(vertical = 8.dp)
-                    )
-                } else {
-                    LazyRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        contentPadding = PaddingValues(vertical = 8.dp)
-                    ) {
-                        items(installedTpaps) { tpap ->
-                            FilterChip(
-                                selected = selectedTpap == tpap,
-                                onClick = { selectedTpap = tpap },
-                                label = { Text(tpap.displayName) }
-                            )
-                        }
-                    }
-                }
             }
 
             Spacer(Modifier.height(16.dp))
@@ -788,7 +739,7 @@ private fun PendingConfirmationBanner(
             )
             Spacer(Modifier.height(4.dp))
             Text(
-                text = "Did your ${formatInr(pending.amount)} payment to ${pending.payeeName} via ${pending.tpapUsed} succeed?",
+                text = "Did your ${formatInr(pending.amount)} payment to ${pending.payeeName} via Google Pay succeed?",
                 style = MaterialTheme.typography.titleMedium
             )
             Spacer(Modifier.height(12.dp))
@@ -875,7 +826,7 @@ private fun ExpensesHistoryScreen(expenses: List<ExpenseEntity>) {
                                 )
                                 Text(
                                     text = buildString {
-                                        append("${expense.category} • ${expense.tpapUsed}")
+                                        append(expense.category)
                                         if (expense.groupId != null) append(" • Split")
                                     },
                                     style = MaterialTheme.typography.bodySmall,

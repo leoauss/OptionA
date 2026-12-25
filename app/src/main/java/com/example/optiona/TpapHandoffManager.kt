@@ -9,7 +9,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
-import android.net.Uri
 import android.os.Build
 import android.widget.Toast
 import androidx.core.content.FileProvider
@@ -20,34 +19,25 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
 
-enum class TpapApp(val displayName: String, val packageName: String) {
-    GPAY("Google Pay", "com.google.android.apps.nbu.paisa.user"),
-    PHONEPE("PhonePe", "com.phonepe.app"),
-    PAYTM("Paytm", "net.one97.paytm"),
-    BHIM("BHIM", "in.org.npci.upiapp")
-}
-
 object TpapHandoffManager {
 
+    private const val GPAY_PACKAGE = "com.google.android.apps.nbu.paisa.user"
+    private const val GPAY_NAME = "Google Pay"
     private const val STATIC_QR_LIMIT_INR = 2000.0
 
-    fun getInstalledTpaps(context: Context): List<TpapApp> {
-        val pm = context.packageManager
-        return TpapApp.entries.filter { tpap ->
-            try {
-                pm.getPackageInfo(tpap.packageName, 0)
-                true
-            } catch (_: PackageManager.NameNotFoundException) {
-                false
-            }
+    fun isGooglePayInstalled(context: Context): Boolean {
+        return try {
+            context.packageManager.getPackageInfo(GPAY_PACKAGE, 0)
+            true
+        } catch (_: PackageManager.NameNotFoundException) {
+            false
         }
     }
 
     fun executeHandoff(
         context: Context,
         parsedQr: ParsedUpiQr,
-        amount: Double,
-        targetTpap: TpapApp
+        amount: Double
     ) {
         if (amount <= 0.0 || amount.isNaN() || amount.isInfinite()) {
             Toast.makeText(context, "Enter a valid amount", Toast.LENGTH_SHORT).show()
@@ -62,66 +52,29 @@ object TpapHandoffManager {
 
         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
 
-        // 1. Google Pay: Unmodified QR image share opens "Enter Amount" directly (up to ₹2,000)
-        if (targetTpap == TpapApp.GPAY) {
-            if (amount <= STATIC_QR_LIMIT_INR) {
-                if (tryShareQrImage(context, clipboard, parsedQr, formattedAmount, targetTpap)) {
-                    return
-                }
+        // Unmodified QR image share opens "Enter Amount" directly in Google Pay (up to ₹2,000)
+        if (amount <= STATIC_QR_LIMIT_INR) {
+            if (tryShareQrImage(context, clipboard, parsedQr, formattedAmount)) {
+                return
             }
-            // Over ₹2,000 on GPay: open GPay home screen with VPA copied for live-camera scan
-            launchWithCopiedVpa(
-                context = context,
-                clipboard = clipboard,
-                vpa = parsedQr.vpa,
-                targetTpap = targetTpap,
-                toastMessage = "Over ₹2,000 gallery limit: Scan QR in GPay (Pay ₹$formattedAmount)"
-            )
-            return
         }
 
-        // 2. Other TPAPs (PhonePe / Paytm / BHIM): Open amount screen via amount-free upi://pay
-        // Note: Works for P2P QRs; merchant QRs will still be gated by the TPAP's risk policy
-        clipboard.setPrimaryClip(ClipData.newPlainText("UPI Amount", formattedAmount))
-        val uriWithoutAmount = Uri.Builder()
-            .scheme("upi")
-            .authority("pay")
-            .appendQueryParameter("pa", parsedQr.vpa)
-            .appendQueryParameter("pn", parsedQr.payeeName)
-            .appendQueryParameter("cu", "INR")
-            .build()
-
-        val viewIntent = Intent(Intent.ACTION_VIEW, uriWithoutAmount).apply {
-            setPackage(targetTpap.packageName)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-
-        try {
-            Toast.makeText(
-                context,
-                "Copied ₹$formattedAmount — paste in ${targetTpap.displayName}",
-                Toast.LENGTH_SHORT
-            ).show()
-            context.startActivity(viewIntent)
-        } catch (_: ActivityNotFoundException) {
-            launchWithCopiedVpa(
-                context = context,
-                clipboard = clipboard,
-                vpa = parsedQr.vpa,
-                targetTpap = targetTpap,
-                toastMessage = "Copied ${parsedQr.vpa} — pay ₹$formattedAmount in ${targetTpap.displayName}"
-            )
-        }
+        // Over ₹2,000 on Google Pay: open home screen with VPA copied for live-camera scan
+        launchWithCopiedVpa(
+            context = context,
+            clipboard = clipboard,
+            vpa = parsedQr.vpa,
+            toastMessage = "Over ₹2,000 gallery limit: Scan QR in GPay (Pay ₹$formattedAmount)"
+        )
     }
 
     private fun tryShareQrImage(
         context: Context,
         clipboard: ClipboardManager,
         parsedQr: ParsedUpiQr,
-        formattedAmount: String,
-        targetTpap: TpapApp
+        formattedAmount: String
     ): Boolean {
-        val qrComponent = resolveQrShareComponent(context, targetTpap.packageName) ?: return false
+        val qrComponent = resolveQrShareComponent(context) ?: return false
 
         val qrDir = File(context.cacheDir, "shared_qr").apply { mkdirs() }
         // Clean up previous QR files so GPay never serves a cached bitmap from an earlier scan
@@ -156,7 +109,7 @@ object TpapHandoffManager {
             clipboard.setPrimaryClip(ClipData.newPlainText("UPI Amount", formattedAmount))
             Toast.makeText(
                 context,
-                "Copied ₹$formattedAmount — paste in ${targetTpap.displayName}",
+                "Copied ₹$formattedAmount — paste in $GPAY_NAME",
                 Toast.LENGTH_SHORT
             ).show()
             context.startActivity(sendIntent)
@@ -166,14 +119,11 @@ object TpapHandoffManager {
         }
     }
 
-    private fun resolveQrShareComponent(
-        context: Context,
-        packageName: String
-    ): ComponentName? {
+    private fun resolveQrShareComponent(context: Context): ComponentName? {
         val pm = context.packageManager
         val probeIntent = Intent(Intent.ACTION_SEND).apply {
             type = "image/png"
-            setPackage(packageName)
+            setPackage(GPAY_PACKAGE)
         }
 
         val receivers = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -212,20 +162,19 @@ object TpapHandoffManager {
         context: Context,
         clipboard: ClipboardManager,
         vpa: String,
-        targetTpap: TpapApp,
         toastMessage: String
     ) {
         clipboard.setPrimaryClip(ClipData.newPlainText("Merchant UPI ID", vpa))
         Toast.makeText(context, toastMessage, Toast.LENGTH_LONG).show()
 
-        val launchIntent = context.packageManager.getLaunchIntentForPackage(targetTpap.packageName)
+        val launchIntent = context.packageManager.getLaunchIntentForPackage(GPAY_PACKAGE)
         if (launchIntent != null) {
             launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(launchIntent)
         } else {
             Toast.makeText(
                 context,
-                "${targetTpap.displayName} is not installed",
+                "$GPAY_NAME is not installed",
                 Toast.LENGTH_SHORT
             ).show()
         }

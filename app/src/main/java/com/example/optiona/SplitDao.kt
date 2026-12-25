@@ -14,9 +14,6 @@ interface SplitDao {
     suspend fun insertGroup(group: GroupEntity): Long
 
     @Insert
-    suspend fun insertMember(member: MemberEntity): Long
-
-    @Insert
     suspend fun insertMembers(members: List<MemberEntity>)
 
     @Insert
@@ -38,13 +35,6 @@ interface SplitDao {
         }
         insertMembers(members)
         return groupId
-    }
-
-    suspend fun addMemberToGroup(groupId: Long, memberName: String) {
-        val trimmed = memberName.trim()
-        if (trimmed.isNotEmpty()) {
-            insertMember(MemberEntity(groupId = groupId, name = trimmed, isSelf = false))
-        }
     }
 
     @Transaction
@@ -79,18 +69,6 @@ interface SplitDao {
     @Query("SELECT * FROM members WHERE groupId = :groupId ORDER BY isSelf DESC, name ASC")
     fun observeMembersForGroup(groupId: Long): Flow<List<MemberEntity>>
 
-    @Query("SELECT * FROM members ORDER BY isSelf DESC, name ASC")
-    fun observeAllMembers(): Flow<List<MemberEntity>>
-
-    @Query("SELECT * FROM expenses WHERE status = 'PENDING' ORDER BY createdAt DESC LIMIT 1")
-    suspend fun getLatestPendingExpense(): ExpenseEntity?
-
-    @Query("UPDATE expenses SET status = 'CONFIRMED' WHERE id = :expenseId")
-    suspend fun markExpenseConfirmed(expenseId: Long)
-
-    @Query("DELETE FROM expenses WHERE id = :expenseId")
-    suspend fun deleteExpenseById(expenseId: Long)
-
     @Query(
         """
         SELECT 
@@ -116,11 +94,9 @@ interface SplitDao {
     @Query(
         """
         SELECT 
-            s.id AS splitId,
             e.payeeName AS payeeName,
             e.category AS category,
-            s.shareAmountPaise AS shareAmountPaise,
-            e.createdAt AS createdAt
+            s.shareAmountPaise AS shareAmountPaise
         FROM expense_splits s
         INNER JOIN expenses e ON s.expenseId = e.id
         WHERE s.memberId = :memberId 
