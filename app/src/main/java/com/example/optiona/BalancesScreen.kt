@@ -1,5 +1,7 @@
 package com.example.optiona
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -7,21 +9,56 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.launch
+import java.io.File
 
 @Composable
 fun BalancesScreen(
-    splitDao: SplitDao,
+    viewModel: BalancesViewModel,
+    snackbarHostState: SnackbarHostState,
     onBackToScanner: () -> Unit
 ) {
-    val scope = rememberCoroutineScope()
-    val balances by splitDao.observeMemberBalances().collectAsState(initial = emptyList())
-    var expandedMemberId by remember { mutableStateOf<Long?>(null) }
-    var showCreateGroupDialog by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val balances by viewModel.balances.collectAsState()
+    val uiState by viewModel.uiState.collectAsState()
+
+    var expandedMemberId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var showCreateGroupDialog by rememberSaveable { mutableStateOf(false) }
+    var showMyUpiDialog by rememberSaveable { mutableStateOf(false) }
+    var pendingSaveFilePath by rememberSaveable { mutableStateOf<String?>(null) }
+
+    val createDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/pdf")
+    ) { destinationUri ->
+        val path = pendingSaveFilePath
+        pendingSaveFilePath = null
+        if (destinationUri != null && path != null) {
+            viewModel.copySavedPdfToUri(File(path), destinationUri)
+        }
+    }
+
+    LaunchedEffect(viewModel) {
+        viewModel.events.collect { event ->
+            when (event) {
+                is BalancesUiEvent.SharePdf -> {
+                    StatementShareManager.sharePdf(context, event.file, event.snapshot)
+                }
+                is BalancesUiEvent.PromptSavePdf -> {
+                    pendingSaveFilePath = event.sourceFile.absolutePath
+                    createDocumentLauncher.launch(event.suggestedFileName)
+                }
+                is BalancesUiEvent.ShowMessage -> {
+                    snackbarHostState.showSnackbar(event.text)
+                }
+            }
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -29,10 +66,22 @@ fun BalancesScreen(
             TopAppBar(
                 title = { Text("Who Owes You") },
                 actions = {
-                    TextButton(onClick = { showCreateGroupDialog = true }) {
+                    TextButton(
+                        onClick = { showMyUpiDialog = true },
+                        contentPadding = PaddingValues(horizontal = 8.dp)
+                    ) {
+                        Text("My UPI")
+                    }
+                    TextButton(
+                        onClick = { showCreateGroupDialog = true },
+                        contentPadding = PaddingValues(horizontal = 8.dp)
+                    ) {
                         Text("+ Group")
                     }
-                    TextButton(onClick = onBackToScanner) {
+                    TextButton(
+                        onClick = onBackToScanner,
+                        contentPadding = PaddingValues(horizontal = 8.dp)
+                    ) {
                         Text("Scan QR")
                     }
                 }
@@ -64,8 +113,10 @@ fun BalancesScreen(
             ) {
                 items(balances, key = { it.memberId }) { item ->
                     val isExpanded = expandedMemberId == item.memberId
+                    val isExporting = uiState.exportingMemberId == item.memberId
+                    val isAnyExporting = uiState.exportingMemberId != null
                     val bills by if (isExpanded) {
-                        splitDao.observeUnsettledBillsForMember(item.memberId)
+                        viewModel.observeTransactions(item.memberId)
                             .collectAsState(initial = emptyList())
                     } else {
                         remember { mutableStateOf(emptyList()) }
@@ -98,17 +149,14 @@ fun BalancesScreen(
                                 }
 
                                 Button(
-                                    onClick = {
-                                        scope.launch {
-                                            splitDao.settleAllForMember(item.memberId)
-                                        }
-                                    }
+                                    onClick = { viewModel.settleMember(item.memberId) },
+                                    enabled = !isExporting
                                 ) {
                                     Text("Settle ${SplitCalculator.formatRupees(item.owedPaise)}")
                                 }
                             }
 
-                            // Expandable list of exact merchant payments covered for this person
+                            // Expandable list of resolved merchant payments + PDF export bar
                             AnimatedVisibility(visible = isExpanded && bills.isNotEmpty()) {
                                 Column(
                                     modifier = Modifier.padding(top = 12.dp),
@@ -117,18 +165,76 @@ fun BalancesScreen(
                                     HorizontalDivider()
                                     bills.forEach { bill ->
                                         Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(vertical = 4.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            Text(
-                                                text = "${bill.payeeName} (${bill.category})",
-                                                style = MaterialTheme.typography.bodySmall
-                                            )
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = bill.resolvedMerchantName,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = "${SplitCalculator.formatShortDate(bill.createdAtMillis)} • of ${SplitCalculator.formatRupees(bill.totalBillPaise)}",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                            Spacer(Modifier.width(12.dp))
                                             Text(
                                                 text = SplitCalculator.formatRupees(bill.shareAmountPaise),
-                                                style = MaterialTheme.typography.bodySmall,
-                                                fontWeight = FontWeight.SemiBold
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.Bold
                                             )
+                                        }
+                                    }
+
+                                    HorizontalDivider(modifier = Modifier.padding(top = 4.dp))
+
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(top = 4.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                viewModel.exportFriendStatement(
+                                                    memberId = item.memberId,
+                                                    target = PdfExportTarget.SHARE
+                                                )
+                                            },
+                                            enabled = !isAnyExporting,
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            if (isExporting) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(16.dp),
+                                                    strokeWidth = 2.dp
+                                                )
+                                                Spacer(Modifier.width(8.dp))
+                                                Text("Exporting...")
+                                            } else {
+                                                Text("Share PDF")
+                                            }
+                                        }
+
+                                        TextButton(
+                                            onClick = {
+                                                viewModel.exportFriendStatement(
+                                                    memberId = item.memberId,
+                                                    target = PdfExportTarget.SAVE_COPY
+                                                )
+                                            },
+                                            enabled = !isAnyExporting
+                                        ) {
+                                            Text("Save Copy")
                                         }
                                     }
                                 }
@@ -144,13 +250,71 @@ fun BalancesScreen(
         CreateGroupDialog(
             onDismiss = { showCreateGroupDialog = false },
             onCreate = { groupName, memberNames ->
-                scope.launch {
-                    splitDao.createGroupWithMembers(groupName, memberNames)
+                viewModel.createGroup(groupName, memberNames) {
                     showCreateGroupDialog = false
                 }
             }
         )
     }
+
+    if (showMyUpiDialog) {
+        MySettlementUpiDialog(
+            currentVpa = uiState.mySettlementVpa,
+            onDismiss = { showMyUpiDialog = false },
+            onSave = { rawVpa ->
+                viewModel.saveMyUpiVpa(rawVpa)
+                showMyUpiDialog = false
+            }
+        )
+    }
+}
+
+@Composable
+private fun MySettlementUpiDialog(
+    currentVpa: String,
+    onDismiss: () -> Unit,
+    onSave: (String) -> Unit
+) {
+    var vpaInput by remember(currentVpa) { mutableStateOf(currentVpa) }
+    val trimmed = vpaInput.trim()
+    val isValidOrBlank = trimmed.isEmpty() || MerchantNormalizer.normalizeVpa(trimmed) != null
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("My Settlement UPI ID") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Optional: embeds a Scan-to-Settle QR code in exported PDFs.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = vpaInput,
+                    onValueChange = { vpaInput = it },
+                    label = { Text("Your UPI ID") },
+                    placeholder = { Text("e.g. name@okaxis") },
+                    singleLine = true,
+                    isError = !isValidOrBlank,
+                    supportingText = if (!isValidOrBlank) {
+                        { Text("Enter a valid UPI ID or leave blank to clear") }
+                    } else null,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = isValidOrBlank,
+                onClick = { onSave(trimmed) }
+            ) {
+                Text(if (trimmed.isEmpty()) "Clear" else "Save")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
 }
 
 @Composable

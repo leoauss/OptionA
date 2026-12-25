@@ -4,7 +4,10 @@ import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 
 @Entity(tableName = "split_groups")
 data class GroupEntity(
@@ -66,13 +69,44 @@ data class MemberBalanceSummary(
     val unsettledBillCount: Int
 )
 
-data class MemberBillDetail(
-    val payeeName: String,
+enum class StatementFilter {
+    UNSETTLED_ONLY,
+    ALL_TRANSACTIONS
+}
+
+data class FriendTransactionItem(
+    val expenseId: Long,
+    val resolvedMerchantName: String, // User-set name -> expense.payeeName -> vpa
     val category: String,
-    val shareAmountPaise: Long
+    val createdAtMillis: Long,
+    val shareAmountPaise: Long,
+    val totalBillPaise: Long,
+    val isSettled: Boolean
+)
+
+data class FriendStatementSnapshot(
+    val statementRefId: String,
+    val generatedAtMillis: Long,
+    val memberId: Long,
+    val memberName: String,
+    val groupName: String,
+    val totalOwedPaise: Long,
+    val transactions: List<FriendTransactionItem>,
+    val filter: StatementFilter = StatementFilter.UNSETTLED_ONLY,
+    val payeeVpaForSettlement: String? = null // Optional user's own UPI ID for QR
 )
 
 object SplitCalculator {
+    private val inLocale = Locale.forLanguageTag("en-IN")
+
+    private val shortDateFormatLocal = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat = SimpleDateFormat("dd MMM", inLocale)
+    }
+
+    private val statementDateFormatLocal = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat = SimpleDateFormat("dd MMM yyyy", inLocale)
+    }
+
     fun calculateEqualShares(
         totalPaise: Long,
         selectedMembers: List<MemberEntity>
@@ -99,11 +133,32 @@ object SplitCalculator {
     }
 
     fun formatRupees(paise: Long): String {
-        val rupees = paise / 100.0
-        return if (paise % 100L == 0L) {
-            "₹${paise / 100}"
+        val sign = if (paise < 0L) "-" else ""
+        val absPaise = abs(paise)
+        val wholeRupees = absPaise / 100L
+        val remPaise = absPaise % 100L
+        val groupedWhole = formatIndianGrouping(wholeRupees)
+        return if (remPaise == 0L) {
+            "${sign}₹$groupedWhole"
         } else {
-            String.format(Locale.US, "₹%.2f", rupees)
+            "${sign}₹$groupedWhole.${remPaise.toString().padStart(2, '0')}"
         }
+    }
+
+    private fun formatIndianGrouping(value: Long): String {
+        val digits = value.toString()
+        if (digits.length <= 3) return digits
+        val lastThree = digits.takeLast(3)
+        val prefix = digits.dropLast(3)
+        val groupedPrefix = prefix.reversed().chunked(2).joinToString(",").reversed()
+        return "$groupedPrefix,$lastThree"
+    }
+
+    fun formatShortDate(epochMillis: Long): String {
+        return requireNotNull(shortDateFormatLocal.get()).format(Date(epochMillis))
+    }
+
+    fun formatStatementDate(epochMillis: Long): String {
+        return requireNotNull(statementDateFormatLocal.get()).format(Date(epochMillis))
     }
 }

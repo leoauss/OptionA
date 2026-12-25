@@ -8,13 +8,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.Color
 import android.os.Build
 import android.widget.Toast
 import androidx.core.content.FileProvider
-import com.google.zxing.BarcodeFormat
-import com.google.zxing.EncodeHintType
-import com.google.zxing.MultiFormatWriter
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
@@ -81,7 +77,7 @@ object TpapHandoffManager {
         qrDir.listFiles()?.forEach { it.delete() }
 
         val qrFile = File(qrDir, "qr_${System.currentTimeMillis()}.png")
-        val qrBitmap = encodeQrBitmap(parsedQr.rawQrString, sizePx = 512)
+        val qrBitmap = QrBitmapEncoder.encode(parsedQr.rawQrString, sizePx = 512)
 
         try {
             FileOutputStream(qrFile).use { out ->
@@ -177,30 +173,6 @@ object TpapHandoffManager {
                 "$GPAY_NAME is not installed",
                 Toast.LENGTH_SHORT
             ).show()
-        }
-    }
-
-    private fun encodeQrBitmap(content: String, sizePx: Int): Bitmap {
-        val hints = mapOf(
-            EncodeHintType.MARGIN to 2,
-            EncodeHintType.CHARACTER_SET to "UTF-8"
-        )
-        val bitMatrix = MultiFormatWriter().encode(
-            content,
-            BarcodeFormat.QR_CODE,
-            sizePx,
-            sizePx,
-            hints
-        )
-        val pixels = IntArray(sizePx * sizePx)
-        for (y in 0 until sizePx) {
-            val offset = y * sizePx
-            for (x in 0 until sizePx) {
-                pixels[offset + x] = if (bitMatrix[x, y]) Color.BLACK else Color.WHITE
-            }
-        }
-        return Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888).apply {
-            setPixels(pixels, 0, sizePx, 0, 0, sizePx, sizePx)
         }
     }
 }

@@ -49,6 +49,8 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -80,6 +82,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.optiona.ui.theme.OptionATheme
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
@@ -111,16 +114,23 @@ fun UpiTrackerApp() {
     val db = remember { AppDatabase.getInstance(context) }
     val expenseDao = remember { db.expenseDao() }
     val splitDao = remember { db.splitDao() }
+    val merchantRepository = remember { MerchantRepository(db) }
+    val userPreferences = remember { UserPreferences(context) }
+    val handoffViewModel: PaymentHandoffViewModel = viewModel(
+        factory = PaymentHandoffViewModel.factory(merchantRepository)
+    )
+    val balancesViewModel: BalancesViewModel = viewModel(
+        factory = BalancesViewModel.factory(context, splitDao, userPreferences)
+    )
+    val handoffState by handoffViewModel.uiState.collectAsState()
+    val snackbarHostState = remember { SnackbarHostState() }
 
     val confirmedExpenses by expenseDao
         .observeConfirmedExpenses()
         .collectAsState(initial = emptyList())
-    val memberBalances by splitDao
-        .observeMemberBalances()
-        .collectAsState(initial = emptyList())
+    val memberBalances by balancesViewModel.balances.collectAsState()
 
     var selectedTab by remember { mutableIntStateOf(0) } // 0 = Scan, 1 = Expenses, 2 = Splits
-    var scannedQr by remember { mutableStateOf<ParsedUpiQr?>(null) }
     var pendingExpense by remember { mutableStateOf<ExpenseEntity?>(null) }
 
     // ON_RESUME confirmation loop: triggers when returning from Google Pay
@@ -139,35 +149,27 @@ fun UpiTrackerApp() {
     }
 
     // Complete full-screen window after scanning a QR code
-    val activeQr = scannedQr
-    if (activeQr != null) {
+    if (handoffState.parsedQr != null) {
         PaymentHandoffScreen(
-            parsedQr = activeQr,
+            uiState = handoffState,
             splitDao = splitDao,
-            onCancel = { scannedQr = null },
-            onProceed = { amount, category, groupId, selectedMembers, customSharesPaise ->
-                scope.launch {
-                    expenseDao.clearAllPending()
-                    splitDao.recordPendingExpenseWithSplits(
-                        expense = ExpenseEntity(
-                            vpa = activeQr.vpa,
-                            payeeName = activeQr.payeeName,
-                            mcc = activeQr.mcc,
-                            category = category,
-                            amount = amount,
-                            status = ExpenseStatus.PENDING,
-                            groupId = groupId
-                        ),
-                        selectedMembers = selectedMembers,
-                        customSharesPaise = customSharesPaise
-                    )
-                    scannedQr = null
-                    TpapHandoffManager.executeHandoff(
-                        context = context,
-                        parsedQr = activeQr,
-                        amount = amount
-                    )
-                }
+            onMerchantNameChange = handoffViewModel::onMerchantNameChanged,
+            onAmountChange = handoffViewModel::onAmountChanged,
+            onCategorySelect = handoffViewModel::onCategorySelected,
+            onCancel = handoffViewModel::onCancel,
+            onProceed = { groupId, selectedMembers, customSharesPaise ->
+                handoffViewModel.onProceedToPay(
+                    groupId = groupId,
+                    selectedMembers = selectedMembers,
+                    customSharesPaise = customSharesPaise,
+                    onReadyForHandoff = { qr, validAmount ->
+                        TpapHandoffManager.executeHandoff(
+                            context = context,
+                            parsedQr = qr,
+                            amount = validAmount
+                        )
+                    }
+                )
             }
         )
         return
@@ -175,6 +177,7 @@ fun UpiTrackerApp() {
 
     Scaffold(
         modifier = Modifier.fillMaxSize(),
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         bottomBar = {
             NavigationBar {
                 NavigationBarItem(
@@ -211,13 +214,19 @@ fun UpiTrackerApp() {
             when (selectedTab) {
                 0 -> QrScannerScreen(
                     isPaused = pendingExpense != null,
-                    onValidUpiQrDetected = { parsed ->
-                        scannedQr = parsed
+                    onValidUpiQrDetected = handoffViewModel::onQrScanned,
+                    onUnsupportedQrDetected = { message ->
+                        scope.launch {
+                            if (snackbarHostState.currentSnackbarData == null) {
+                                snackbarHostState.showSnackbar(message)
+                            }
+                        }
                     }
                 )
                 1 -> ExpensesHistoryScreen(expenses = confirmedExpenses)
                 2 -> BalancesScreen(
-                    splitDao = splitDao,
+                    viewModel = balancesViewModel,
+                    snackbarHostState = snackbarHostState,
                     onBackToScanner = { selectedTab = 0 }
                 )
             }
@@ -249,7 +258,8 @@ fun UpiTrackerApp() {
 @Composable
 private fun QrScannerScreen(
     isPaused: Boolean,
-    onValidUpiQrDetected: (ParsedUpiQr) -> Unit
+    onValidUpiQrDetected: (ParsedUpiQr) -> Unit,
+    onUnsupportedQrDetected: (String) -> Unit
 ) {
     val context = LocalContext.current
     var hasCameraPermission by remember {
@@ -296,7 +306,8 @@ private fun QrScannerScreen(
     Box(modifier = Modifier.fillMaxSize()) {
         CameraPreviewView(
             isPaused = isPaused,
-            onValidUpiQrDetected = onValidUpiQrDetected
+            onValidUpiQrDetected = onValidUpiQrDetected,
+            onUnsupportedQrDetected = onUnsupportedQrDetected
         )
 
         Canvas(modifier = Modifier.fillMaxSize()) {
@@ -334,16 +345,19 @@ private fun QrScannerScreen(
 @Composable
 private fun CameraPreviewView(
     isPaused: Boolean,
-    onValidUpiQrDetected: (ParsedUpiQr) -> Unit
+    onValidUpiQrDetected: (ParsedUpiQr) -> Unit,
+    onUnsupportedQrDetected: (String) -> Unit
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
     val latestCallback by rememberUpdatedState(onValidUpiQrDetected)
+    val latestUnsupportedCallback by rememberUpdatedState(onUnsupportedQrDetected)
 
     val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
     val analyzer = remember {
-        QrBarcodeAnalyzer { parsed ->
-            latestCallback(parsed)
-        }
+        QrBarcodeAnalyzer(
+            onValidUpiQrDetected = { parsed -> latestCallback(parsed) },
+            onUnsupportedQrDetected = { message -> latestUnsupportedCallback(message) }
+        )
     }
 
     var imageAnalysisUseCase by remember { mutableStateOf<ImageAnalysis?>(null) }
@@ -428,31 +442,29 @@ private fun CameraPreviewView(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PaymentHandoffScreen(
-    parsedQr: ParsedUpiQr,
+    uiState: PaymentHandoffUiState,
     splitDao: SplitDao,
+    onMerchantNameChange: (String) -> Unit,
+    onAmountChange: (String) -> Unit,
+    onCategorySelect: (String) -> Unit,
     onCancel: () -> Unit,
     onProceed: (
-        amount: Double,
-        category: String,
         groupId: Long?,
         selectedMembers: List<MemberEntity>,
         customSharesPaise: Map<Long, Long>?
     ) -> Unit
 ) {
+    val parsedQr = uiState.parsedQr ?: return
+
     // Allow Android system back button/gesture to close the full-screen window cleanly
-    BackHandler { onCancel() }
+    BackHandler(enabled = !uiState.isSubmitting) { onCancel() }
 
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val isGpayInstalled = remember { TpapHandoffManager.isGooglePayInstalled(context) }
 
     val isPresetAmount = !parsedQr.presetAmount.isNullOrBlank()
-    var amountText by remember(parsedQr.rawQrString) {
-        mutableStateOf(parsedQr.presetAmount ?: "")
-    }
-    var selectedCategory by remember(parsedQr.rawQrString) {
-        mutableStateOf(parsedQr.category)
-    }
+    val isMerchantNameValid = MerchantNormalizer.sanitizeMerchantName(uiState.merchantName) != null
 
     // Group, Even/Uneven mode & custom shares state
     val groups by splitDao.observeGroups().collectAsState(initial = emptyList())
@@ -483,7 +495,7 @@ private fun PaymentHandoffScreen(
         customSharesPaise = emptyMap<Long, Long>()
     }
 
-    val parsedAmount = amountText.toDoubleOrNull()
+    val parsedAmount = uiState.amountText.toDoubleOrNull()
     val isAmountValid = parsedAmount != null && parsedAmount > 0.0
     val amountPaise = if (parsedAmount != null && parsedAmount > 0.0) {
         round(parsedAmount * 100.0).toLong()
@@ -515,7 +527,7 @@ private fun PaymentHandoffScreen(
                 title = {
                     Column {
                         Text(
-                            text = parsedQr.payeeName,
+                            text = uiState.merchantName.ifBlank { "New Merchant" },
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold
                         )
@@ -530,7 +542,10 @@ private fun PaymentHandoffScreen(
                     }
                 },
                 actions = {
-                    TextButton(onClick = onCancel) {
+                    TextButton(
+                        onClick = onCancel,
+                        enabled = !uiState.isSubmitting
+                    ) {
                         Text("Close")
                     }
                 }
@@ -546,31 +561,38 @@ private fun PaymentHandoffScreen(
                 ) {
                     OutlinedButton(
                         onClick = onCancel,
+                        enabled = !uiState.isSubmitting,
                         modifier = Modifier.weight(1f)
                     ) {
                         Text("Cancel")
                     }
                     Button(
                         onClick = {
-                            val validAmount = parsedAmount ?: return@Button
                             val finalCustomShares = if (selectedGroup != null && splitMode == SplitMode.UNEVEN) {
                                 includedMembers.associate { it.id to (customSharesPaise[it.id] ?: 0L) }
                             } else {
                                 null
                             }
                             onProceed(
-                                validAmount,
-                                selectedCategory,
                                 selectedGroup?.id,
                                 includedMembers,
                                 finalCustomShares
                             )
                         },
-                        enabled = isAmountValid && isGpayInstalled && isSplitValid,
+                        enabled = isAmountValid &&
+                            isMerchantNameValid &&
+                            isGpayInstalled &&
+                            isSplitValid &&
+                            !uiState.isResolvingMerchant &&
+                            !uiState.isSubmitting,
                         modifier = Modifier.weight(1.6f)
                     ) {
                         Text(
-                            text = if (isGpayInstalled) "Pay via Google Pay" else "Google Pay Not Installed"
+                            text = when {
+                                uiState.isSubmitting -> "Saving..."
+                                isGpayInstalled -> "Pay via Google Pay"
+                                else -> "Google Pay Not Installed"
+                            }
                         )
                     }
                 }
@@ -586,12 +608,33 @@ private fun PaymentHandoffScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             OutlinedTextField(
-                value = amountText,
-                onValueChange = { input ->
-                    if (!isPresetAmount && (input.isEmpty() || Regex("^\\d{0,6}(\\.\\d{0,2})?$").matches(input))) {
-                        amountText = input
+                value = uiState.merchantName,
+                onValueChange = onMerchantNameChange,
+                label = { Text("Merchant Name") },
+                placeholder = { Text("e.g. Sharma Kirana") },
+                singleLine = true,
+                enabled = !uiState.isResolvingMerchant && !uiState.isSubmitting,
+                isError = uiState.nameError != null,
+                supportingText = {
+                    when {
+                        uiState.nameError != null -> Text(uiState.nameError)
+                        uiState.isResolvingMerchant -> Text("Looking up merchant...")
+                        uiState.isKnownMerchant && uiState.hasUserEditedName ->
+                            Text("Edited — will update saved name for ${parsedQr.vpa}")
+                        uiState.isKnownMerchant ->
+                            Text("Auto-filled from saved merchants (edit to rename)")
+                        !parsedQr.isAutoSaveEligible ->
+                            Text("Dynamic one-time QR — name won't be saved to directory")
+                        else ->
+                            Text("New merchant — name will be saved automatically")
                     }
                 },
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            OutlinedTextField(
+                value = uiState.amountText,
+                onValueChange = onAmountChange,
                 readOnly = isPresetAmount,
                 label = { Text(if (isPresetAmount) "Amount (Fixed by QR)" else "Amount (₹)") },
                 prefix = { Text("₹ ") },
@@ -670,8 +713,8 @@ private fun PaymentHandoffScreen(
                 ) {
                     items(MccMapper.ALL_CATEGORIES) { category ->
                         FilterChip(
-                            selected = selectedCategory == category,
-                            onClick = { selectedCategory = category },
+                            selected = uiState.selectedCategory == category,
+                            onClick = { onCategorySelect(category) },
                             label = { Text(category) }
                         )
                     }
@@ -684,6 +727,14 @@ private fun PaymentHandoffScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
                     modifier = Modifier.padding(vertical = 4.dp)
+                )
+            }
+
+            uiState.submitError?.let { errorMsg ->
+                Text(
+                    text = errorMsg,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
                 )
             }
 

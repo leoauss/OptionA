@@ -94,18 +94,74 @@ interface SplitDao {
     @Query(
         """
         SELECT 
-            e.payeeName AS payeeName,
+            e.id AS expenseId,
+            COALESCE(
+                NULLIF(TRIM(mm.merchant_name), ''),
+                NULLIF(TRIM(e.payeeName), ''),
+                e.vpa
+            ) AS resolvedMerchantName,
             e.category AS category,
-            s.shareAmountPaise AS shareAmountPaise
+            e.createdAt AS createdAtMillis,
+            s.shareAmountPaise AS shareAmountPaise,
+            CAST(ROUND(e.amount * 100.0) AS INTEGER) AS totalBillPaise,
+            s.isSettled AS isSettled
         FROM expense_splits s
         INNER JOIN expenses e ON s.expenseId = e.id
-        WHERE s.memberId = :memberId 
-          AND s.isSettled = 0 
+        LEFT JOIN merchant_mappings mm ON mm.merchant_id = e.merchantId
+        WHERE s.memberId = :memberId
+          AND s.isSettled = 0
           AND e.status = 'CONFIRMED'
         ORDER BY e.createdAt DESC
         """
     )
-    fun observeUnsettledBillsForMember(memberId: Long): Flow<List<MemberBillDetail>>
+    fun observeUnsettledTransactionsForMember(memberId: Long): Flow<List<FriendTransactionItem>>
+
+    @Query(
+        """
+        SELECT 
+            e.id AS expenseId,
+            COALESCE(
+                NULLIF(TRIM(mm.merchant_name), ''),
+                NULLIF(TRIM(e.payeeName), ''),
+                e.vpa
+            ) AS resolvedMerchantName,
+            e.category AS category,
+            e.createdAt AS createdAtMillis,
+            s.shareAmountPaise AS shareAmountPaise,
+            CAST(ROUND(e.amount * 100.0) AS INTEGER) AS totalBillPaise,
+            s.isSettled AS isSettled
+        FROM expense_splits s
+        INNER JOIN expenses e ON s.expenseId = e.id
+        LEFT JOIN merchant_mappings mm ON mm.merchant_id = e.merchantId
+        WHERE s.memberId = :memberId
+          AND (:includeSettled = 1 OR s.isSettled = 0)
+          AND e.status = 'CONFIRMED'
+        ORDER BY e.createdAt DESC
+        """
+    )
+    suspend fun getTransactionsForMemberSnapshot(
+        memberId: Long,
+        includeSettled: Boolean = false
+    ): List<FriendTransactionItem>
+
+    @Query(
+        """
+        SELECT 
+            m.id AS memberId,
+            m.name AS memberName,
+            g.name AS groupName,
+            COALESCE(SUM(CASE WHEN s.isSettled = 0 AND e.status = 'CONFIRMED' THEN s.shareAmountPaise ELSE 0 END), 0) AS owedPaise,
+            SUM(CASE WHEN s.isSettled = 0 AND e.status = 'CONFIRMED' THEN 1 ELSE 0 END) AS unsettledBillCount
+        FROM members m
+        INNER JOIN split_groups g ON m.groupId = g.id
+        LEFT JOIN expense_splits s ON s.memberId = m.id
+        LEFT JOIN expenses e ON s.expenseId = e.id
+        WHERE m.id = :memberId
+        GROUP BY m.id, m.name, g.name
+        LIMIT 1
+        """
+    )
+    suspend fun getMemberSummarySnapshot(memberId: Long): MemberBalanceSummary?
 
     @Query(
         """

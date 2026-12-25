@@ -12,7 +12,8 @@ import com.google.mlkit.vision.common.InputImage
 import java.util.concurrent.atomic.AtomicBoolean
 
 class QrBarcodeAnalyzer(
-    private val onValidUpiQrDetected: (ParsedUpiQr) -> Unit
+    private val onValidUpiQrDetected: (ParsedUpiQr) -> Unit,
+    private val onUnsupportedQrDetected: (String) -> Unit = {}
 ) : ImageAnalysis.Analyzer {
 
     private val options = BarcodeScannerOptions.Builder()
@@ -21,6 +22,10 @@ class QrBarcodeAnalyzer(
 
     private val scanner = BarcodeScanning.getClient(options)
     private val isLocked = AtomicBoolean(false)
+
+    @Volatile
+    private var lastUnsupportedNotifyMs = 0L
+    private val unsupportedCooldownMs = 2_500L
 
     fun unlock() {
         isLocked.set(false)
@@ -55,10 +60,21 @@ class QrBarcodeAnalyzer(
             .addOnSuccessListener { barcodes ->
                 for (barcode in barcodes) {
                     val raw = barcode.rawValue ?: continue
-                    val parsed = UpiQrParser.parse(raw)
-                    if (parsed != null && isLocked.compareAndSet(false, true)) {
-                        onValidUpiQrDetected(parsed)
-                        break
+                    when (val result = UpiQrParser.parseResult(raw)) {
+                        is QrParseResult.Valid -> {
+                            if (isLocked.compareAndSet(false, true)) {
+                                onValidUpiQrDetected(result.qr)
+                                break
+                            }
+                        }
+                        is QrParseResult.UnsupportedBharatQr -> {
+                            val now = System.currentTimeMillis()
+                            if (now - lastUnsupportedNotifyMs > unsupportedCooldownMs) {
+                                lastUnsupportedNotifyMs = now
+                                onUnsupportedQrDetected("BharatQR (EMVCo) format is not supported yet")
+                            }
+                        }
+                        QrParseResult.Ignored -> Unit
                     }
                 }
             }

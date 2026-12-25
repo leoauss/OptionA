@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <cache-path name="shared_qr" path="shared_qr/" />
+    <cache-path name="shared_pdfs" path="shared_pdfs/" />
 </paths>
